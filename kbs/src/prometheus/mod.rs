@@ -183,6 +183,22 @@ pub(crate) static ACTIVE_CONNECTIONS: LazyLock<Gauge> = LazyLock::new(|| {
     Gauge::with_opts(opts).unwrap()
 });
 
+/// KBS Policy Reloads Total
+pub(crate) static KBS_POLICY_RELOADS: LazyLock<Counter> = LazyLock::new(|| {
+    make_counter!(
+        "kbs_policy_reloads_total",
+        "Total count of successful runtime resource-policy reloads from the mounted policy file"
+    )
+});
+
+/// KBS Policy Reload Failures Total
+pub(crate) static KBS_POLICY_RELOAD_FAILURES: LazyLock<Counter> = LazyLock::new(|| {
+    make_counter!(
+        "kbs_policy_reload_failures_total",
+        "Total count of runtime resource-policy reloads that failed verification or storage; the previously stored policy stays in effect"
+    )
+});
+
 /// KBS Build Info
 pub(crate) static BUILD_INFO: LazyLock<Gauge> = LazyLock::new(|| {
     let opts = Opts::new("kbs_build_info", "KBS binary build info").const_labels(
@@ -245,6 +261,12 @@ static INSTANCE: LazyLock<Registry> = LazyLock::new(|| {
     registry.register(Box::new(AUTH_ERRORS.clone())).unwrap();
     registry
         .register(Box::new(ACTIVE_CONNECTIONS.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(KBS_POLICY_RELOADS.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(KBS_POLICY_RELOAD_FAILURES.clone()))
         .unwrap();
     registry.register(Box::new(BUILD_INFO.clone())).unwrap();
 
