@@ -175,6 +175,28 @@ impl ApiServer {
             }
         };
 
+        // A body that verifies (or is unsigned) can still be unparseable
+        // Rego; the policy engine parses at evaluation time, so storing it
+        // would break every subsequent request. Validate the candidate's
+        // Rego text BEFORE the swap and keep the old policy when it does
+        // not parse — the same failure discipline as verification above.
+        // (The startup and admin POST paths do not do this: at boot a
+        // broken file is broken from the first request either way, and the
+        // admin path is unchanged per the design contract. The periodic
+        // swap replaces a WORKING policy, so it holds the stricter bar.)
+        let rego_texts = policy_artifact::rego_texts_for_validation(policy_config, &body);
+        if let Some(bad) = rego_texts.iter().find(|rego| !rego_parses(rego)) {
+            error!(
+                "periodic policy reload rejected the changed policy file {}: the candidate Rego \
+                     does not parse ({} byte(s) of policy text); keeping the previously stored policy",
+                policy_path.display(),
+                bad.len()
+            );
+            KBS_POLICY_RELOAD_FAILURES.inc();
+            *last_hash = Some(hash);
+            return PolicyReloadOutcome::Rejected;
+        }
+
         match policy_engine
             .set_policy(KBS_POLICY_ID, &stored_policy, true)
             .await
@@ -209,7 +231,13 @@ impl ApiServer {
     /// process/runtime that started it. No-op unless
     /// [`Self::policy_reload_enabled`] — `0` (or no `policy_path`) keeps
     /// byte-for-byte today's behaviour.
-    fn spawn_policy_reload_task(&self) {
+    ///
+    /// `startup_policy_raw` is the exact file text `startup_policy` read and
+    /// stored at boot. The task's baseline hash comes from THOSE bytes, not
+    /// from re-reading the file at spawn time, so a publication that lands
+    /// between the startup read and the first tick is detected and installed
+    /// instead of being mistaken for the already-applied state.
+    fn spawn_policy_reload_task(&self, startup_policy_raw: &str) {
         if !Self::policy_reload_enabled(&self.config.policy_engine) {
             return;
         }
@@ -217,16 +245,9 @@ impl ApiServer {
         let interval = self.config.policy_engine.policy_reload_interval_secs;
         let policy_config = self.config.policy_engine.clone();
         let policy_engine = self.policy_engine.clone();
+        let mut last_hash = Some(sha256_hex(startup_policy_raw.as_bytes()));
 
         tokio::spawn(async move {
-            // Start from the file as it exists now: startup already stored it,
-            // so the first observation must not count as a change.
-            let mut last_hash = policy_config
-                .policy_path
-                .as_deref()
-                .and_then(|path| fs::read_to_string(path).ok())
-                .map(|body| sha256_hex(body.as_bytes()));
-
             info!(
                 "periodic policy reload task started: path={:?}, interval={}s",
                 policy_config.policy_path, interval
@@ -344,9 +365,9 @@ impl ApiServer {
             .await
             .map_err(|e| Error::StorageBackendInitialization { source: e })?;
         let policy_engine = PolicyEngine::new(policy_storage_backend);
-        let startup_policy = Self::startup_policy(&config)?;
+        let startup_policy_raw = Self::startup_policy(&config)?;
         let startup_policy =
-            policy_artifact::policy_for_storage(&config.policy_engine, &startup_policy)
+            policy_artifact::policy_for_storage(&config.policy_engine, &startup_policy_raw)
                 .map_err(|source| Error::PolicyInitializationFailed { source })?;
 
         policy_engine
@@ -379,7 +400,7 @@ impl ApiServer {
 
         // Periodic in-pod policy reload (cap#439): no-op (no task spawned)
         // unless a policy path is configured with a non-zero interval.
-        api_server.spawn_policy_reload_task();
+        api_server.spawn_policy_reload_task(&startup_policy_raw);
 
         Ok(api_server)
     }
@@ -929,6 +950,15 @@ fn decode_hex_array<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 fn sha256_bytes(value: &[u8]) -> [u8; 32] {
     Sha256::digest(value).into()
+}
+
+/// Whether a Rego policy text parses (Regorus `add_policy` parses eagerly).
+/// Used by the periodic policy reload to keep a candidate that would break
+/// every subsequent evaluation out of storage.
+fn rego_parses(rego: &str) -> bool {
+    regorus::Engine::new()
+        .add_policy(String::new(), rego.to_string())
+        .is_ok()
 }
 
 fn sha256_hex(value: &[u8]) -> String {
@@ -2129,7 +2159,9 @@ mod workload_resource_tests {
 mod policy_reload_tests {
     use super::*;
     use crate::config::PolicyEngineConfig;
+    use ed25519_dalek::Signer;
     use key_value_storage::{KeyValueStorageStructConfig, KeyValueStorageType};
+    use serial_test::serial;
     use tempfile::TempDir;
 
     const OLD_POLICY: &str = "package policy\n\ndefault allow := false\n";
@@ -2211,6 +2243,7 @@ mod policy_reload_tests {
         assert_eq!(last_hash, Some(sha256_of(new_body)));
     }
 
+    #[serial]
     #[tokio::test]
     async fn invalid_file_keeps_the_old_policy_and_counts_once_per_version() {
         let dir = TempDir::new().unwrap();
@@ -2327,6 +2360,116 @@ mod policy_reload_tests {
             policy_reload_interval_secs: 30,
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn file_swapped_after_startup_is_installed_on_first_poll() {
+        // The race the review found (thread 4745224850): the file changes
+        // between the startup read and the reload task's baseline. The
+        // baseline hash comes from the STARTUP body, so the swapped-in body
+        // is detected on the first poll instead of being mistaken for the
+        // already-applied state.
+        let startup_body = "{\"artifacts\":[],\"schema_version\":\"0\"}";
+        let replacement = "{\"artifacts\":[],\"schema_version\":\"1\"}";
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        // The mount has already moved on by the time the task starts.
+        std::fs::write(&path, replacement).unwrap();
+
+        let config = signed_config(path.clone());
+        let engine = memory_engine_with(OLD_POLICY).await;
+        // Baseline as spawn_policy_reload_task now computes it: the hash of
+        // the exact bytes startup read, NOT of the file's current content.
+        let mut last_hash = Some(sha256_of(startup_body));
+
+        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
+        assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), replacement);
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn malformed_rego_is_rejected_and_keeps_the_old_policy() {
+        // The review's unsigned-mode case (thread 4745225159): a body that
+        // verifies trivially (unsigned) but does not parse as Rego must not
+        // replace a WORKING policy, or every subsequent request fails at
+        // evaluation time.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        let raw_v1 = "package policy\n\ndefault allow := false\n";
+        std::fs::write(&path, raw_v1).unwrap();
+
+        let config = unsigned_config(path.clone());
+        let engine = memory_engine_with(raw_v1).await;
+        let mut last_hash = Some(sha256_of(raw_v1));
+
+        let malformed = "package policy\n\ndefault allow :=\n";
+        std::fs::write(&path, malformed).unwrap();
+
+        let failures_before = crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get();
+        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Rejected);
+
+        // The working policy keeps serving.
+        assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), raw_v1);
+        // The failure is counted (another counter-asserting test may run in
+        // parallel, so assert growth, not an exact delta).
+        assert!(crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get() > failures_before);
+        // The rejected version is recorded: identical bytes are not retried.
+        let second = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        assert_eq!(second, PolicyReloadOutcome::Unchanged);
+    }
+
+    #[tokio::test]
+    async fn signed_changed_valid_artifact_is_stored() {
+        // A genuinely signed workload policy reloads (thread 4745225999: the
+        // empty-set body alone left the signed path without a real
+        // artifact-level proof).
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let rego = "package policy\n\ndefault allow := false\nallow := true\n";
+        let mut artifact = policy_artifact::SignedPolicyArtifact {
+            metadata: policy_artifact::PolicyMetadata {
+                app_id: "11111111-1111-1111-1111-111111111111".into(),
+                deploy_id: "22222222-2222-2222-2222-222222222222".into(),
+                descriptor_core_hash: "00".repeat(32),
+                descriptor_signing_pubkey: hex::encode(signing_key.verifying_key().to_bytes()),
+                platform_release_version: "test".into(),
+                policy_template_id: "resource-policy".into(),
+                policy_template_sha256: sha256_of(rego),
+                agent_policy_sha256: None,
+                genpolicy_version_pin: None,
+                signed_at: "2026-11-30T00:00:00Z".into(),
+                key_id: "test-key".into(),
+            },
+            rego_text: rego.to_string(),
+            rego_sha256: None,
+            agent_policy_text: None,
+            agent_policy_sha256: None,
+            signature: String::new(),
+            verify_pubkey_b64: None,
+            org_keyring: None,
+        };
+        let message = policy_artifact::policy_artifact_message(&artifact).unwrap();
+        artifact.signature = hex::encode(signing_key.sign(&message).to_bytes());
+        let signed_body = serde_json::to_string(&artifact).unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        std::fs::write(&path, &signed_body).unwrap();
+
+        let config = PolicyEngineConfig {
+            require_signed_policy: true,
+            signed_policy_public_key: Some(hex::encode(signing_key.verifying_key().to_bytes())),
+            policy_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let engine = memory_engine_with(OLD_POLICY).await;
+        // Baseline: the startup body was the previous (empty-set) policy.
+        let mut last_hash = Some(sha256_of(VALID_BODY_V1));
+
+        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
+        assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), signed_body);
     }
 
     #[test]
