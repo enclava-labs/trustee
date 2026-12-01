@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_INSECURE_HTTP: bool = false;
 const DEFAULT_SOCKET: &str = "127.0.0.1:8080";
 const DEFAULT_PAYLOAD_REQUEST_SIZE: u32 = 2;
+const DEFAULT_POLICY_RELOAD_INTERVAL_SECS: u64 = 30;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
@@ -54,7 +55,7 @@ impl Default for HttpServerConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PolicyEngineConfig {
     /// Path to a Rego policy file to load at startup.
@@ -80,6 +81,33 @@ pub struct PolicyEngineConfig {
     /// Do not populate this from CAP or from the artifact itself. It is an
     /// independent Trustee trust anchor for customer/CI-signed artifacts.
     pub trusted_descriptor_public_keys: Vec<String>,
+
+    /// Periodic in-pod policy reload interval, in seconds.
+    ///
+    /// When `policy_path` is set and this is non-zero, the KBS re-reads the
+    /// mounted policy file on this cadence and, when its bytes change, runs
+    /// the SAME verification and storage path as startup
+    /// (`policy_artifact::policy_for_storage` -> `set_policy`). A file that
+    /// fails verification leaves the previously stored policy in place, logs
+    /// at error and increments `kbs_policy_reload_failures_total` — no crash,
+    /// no partial swap. `0` disables the periodic reload; the startup read is
+    /// unaffected either way.
+    ///
+    /// Default: 30.
+    pub policy_reload_interval_secs: u64,
+}
+
+impl Default for PolicyEngineConfig {
+    fn default() -> Self {
+        Self {
+            policy_path: None,
+            require_signed_policy: false,
+            signed_policy_public_key: None,
+            trusted_org_owner_public_keys: Vec::new(),
+            trusted_descriptor_public_keys: Vec::new(),
+            policy_reload_interval_secs: DEFAULT_POLICY_RELOAD_INTERVAL_SECS,
+        }
+    }
 }
 
 /// Contains all configurable KBS properties.
@@ -224,6 +252,7 @@ mod tests {
             signed_policy_public_key: None,
             trusted_org_owner_public_keys: Vec::new(),
             trusted_descriptor_public_keys: Vec::new(),
+            policy_reload_interval_secs: 30,
         },
         storage_backend: StorageBackendConfig {
             storage_type: KeyValueStorageType::LocalJson,
@@ -279,6 +308,7 @@ mod tests {
             signed_policy_public_key: None,
             trusted_org_owner_public_keys: Vec::new(),
             trusted_descriptor_public_keys: Vec::new(),
+            policy_reload_interval_secs: 30,
         },
         storage_backend: StorageBackendConfig::default(),
         session_storage_type: None,

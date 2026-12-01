@@ -150,6 +150,38 @@ pub(crate) fn policy_for_storage(config: &PolicyEngineConfig, policy_body: &str)
     Ok(policy_body.to_string())
 }
 
+/// The Rego policy texts a candidate body would put into evaluation.
+///
+/// For an unsigned (raw Rego) body: the body itself. For a signed body: the
+/// `rego_text` of every artifact in the set (or of the single artifact). An
+/// empty set (the signed deny-all representation) yields no texts — there is
+/// nothing to parse and `select_verified_artifact` rejects it at evaluation.
+/// A body that is neither (deserialization fails) also yields no texts: such
+/// a body cannot pass `policy_for_storage` under signed enforcement, and
+/// under unsigned enforcement it IS the raw Rego to check.
+pub(crate) fn rego_texts_for_validation(
+    config: &PolicyEngineConfig,
+    policy_body: &str,
+) -> Vec<String> {
+    if !config.require_signed_policy {
+        // The stored body IS the Rego that evaluation will parse.
+        return vec![policy_body.to_string()];
+    }
+
+    if let Ok(set) = serde_json::from_str::<SignedPolicyArtifactSet>(policy_body) {
+        return set.artifacts.into_iter().map(|a| a.rego_text).collect();
+    }
+
+    if let Ok(artifact) = serde_json::from_str::<SignedPolicyArtifact>(policy_body) {
+        return vec![artifact.rego_text];
+    }
+
+    // Unreachable for a body that passed `policy_for_storage` under signed
+    // enforcement (verification already parsed it as a set or an artifact);
+    // nothing to check.
+    Vec::new()
+}
+
 pub(crate) fn verify(
     config: &PolicyEngineConfig,
     policy_body: &str,
@@ -479,7 +511,7 @@ pub(crate) fn ce_v1_bytes(records: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-fn policy_artifact_message(artifact: &SignedPolicyArtifact) -> Result<Vec<u8>> {
+pub(crate) fn policy_artifact_message(artifact: &SignedPolicyArtifact) -> Result<Vec<u8>> {
     let metadata_hash = canonical_policy_metadata_hash(&artifact.metadata)?;
     let rego_hash: [u8; 32] = Sha256::digest(artifact.rego_text.as_bytes()).into();
     if let Some(expected) = artifact.rego_sha256.as_deref() {
