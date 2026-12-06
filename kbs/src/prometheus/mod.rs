@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use prometheus::{
-    Counter, CounterVec, Gauge, Histogram, HistogramOpts, Opts, Registry, TextEncoder,
+    Counter, CounterVec, Gauge, Histogram, HistogramOpts, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 macro_rules! make_counter {
@@ -199,6 +199,27 @@ pub(crate) static KBS_POLICY_RELOAD_FAILURES: LazyLock<Counter> = LazyLock::new(
     )
 });
 
+/// KBS Served Policy SHA-256
+///
+/// cap#469 D-C follow-up: the SHA-256 of the policy body the policy storage
+/// currently SERVES; the (single) child reads 1. The value is the hash of
+/// the mounted file's BYTES (the same bytes cap publishes as
+/// `policy_sha256_hex`), never a hash of the post-verification policy text.
+/// Exactly ONE child exists at any time: the writer sets the new label,
+/// removes the previous one, and only then advances
+/// `kbs_policy_reloads_total`. After an admin POST policy the gauge keeps
+/// reporting the last FILE-sourced served body until the next file reload:
+/// the admin path is unchanged by design, and cap's fence stays sound
+/// because its proof requires a counter advance, which only a file reload
+/// produces, and that reload sets this gauge.
+pub(crate) static KBS_SERVED_POLICY_SHA256: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    let opts = Opts::new(
+        "kbs_served_policy_sha256",
+        "The SHA-256 of the policy body the policy storage currently serves; 1 for the served hash",
+    );
+    IntGaugeVec::new(opts, &["sha256"]).unwrap()
+});
+
 /// KBS Build Info
 pub(crate) static BUILD_INFO: LazyLock<Gauge> = LazyLock::new(|| {
     let opts = Opts::new("kbs_build_info", "KBS binary build info").const_labels(
@@ -267,6 +288,9 @@ static INSTANCE: LazyLock<Registry> = LazyLock::new(|| {
         .unwrap();
     registry
         .register(Box::new(KBS_POLICY_RELOAD_FAILURES.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(KBS_SERVED_POLICY_SHA256.clone()))
         .unwrap();
     registry.register(Box::new(BUILD_INFO.clone())).unwrap();
 

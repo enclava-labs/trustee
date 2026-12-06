@@ -94,6 +94,41 @@ pub struct ApiServer {
     token_verifier: TokenVerifier,
 }
 
+/// Set the served-policy gauge to `new_hash` (cap#469 D-C follow-up, D2).
+///
+/// The new child reads 1 FIRST, the previous label set is removed in the
+/// same step (exactly one child at any time — a stale second line reading 1
+/// would look ambiguous to cap's reader and veto every publication after
+/// the first), and only then may `kbs_policy_reloads_total` advance. The
+/// state `served_hash` mirrors the label that currently reads 1; it moves
+/// ONLY on an accepted swap (unlike `last_hash`, which also moves on a
+/// rejected body). The value is the hash of the mounted file's BYTES, never
+/// a hash of the post-verification policy text.
+/// cap#469 D-C (D2): the served-policy gauge's first child, set right after
+/// the boot `set_policy` succeeds and BEFORE the reload task spawns. The
+/// value is the hash of the STARTUP bytes (the exact file text `new` read),
+/// so the gauge names the body actually serving; the reload task's
+/// `served_hash` state is initialised from the same value. The admin POST
+/// policy path is unchanged and does NOT touch this gauge (D7).
+fn set_startup_served_policy_sha256(startup_policy_raw: &str) {
+    let startup_hash = sha256_hex(startup_policy_raw.as_bytes());
+    crate::prometheus::KBS_SERVED_POLICY_SHA256
+        .with_label_values(&[startup_hash.as_str()])
+        .set(1);
+}
+
+fn set_served_policy_sha256(new_hash: &str, served_hash: &mut Option<String>) {
+    crate::prometheus::KBS_SERVED_POLICY_SHA256
+        .with_label_values(&[new_hash])
+        .set(1);
+    if let Some(previous) = served_hash.replace(new_hash.to_string()) {
+        // Not-found cannot happen (the state mirrors the exported label),
+        // but the first swap is ignored defensively rather than unwrapped.
+        let _ =
+            crate::prometheus::KBS_SERVED_POLICY_SHA256.remove_label_values(&[previous.as_str()]);
+    }
+}
+
 impl ApiServer {
     fn startup_policy(config: &KbsConfig) -> Result<String> {
         if let Some(policy_path) = &config.policy_engine.policy_path {
@@ -137,6 +172,7 @@ impl ApiServer {
         policy_config: &PolicyEngineConfig,
         policy_engine: &PolicyEngine<Regorus>,
         last_hash: &mut Option<String>,
+        served_hash: &mut Option<String>,
     ) -> PolicyReloadOutcome {
         let Some(policy_path) = &policy_config.policy_path else {
             return PolicyReloadOutcome::Unchanged;
@@ -206,6 +242,13 @@ impl ApiServer {
                     "periodic policy reload applied a changed policy file {}",
                     policy_path.display()
                 );
+                // cap#469 D-C (D2): the new child reads 1 BEFORE the
+                // counter advances (cap's fence may read the gauge the
+                // moment the counter passes its baseline), and the previous
+                // label is removed in the same step. Rejected and
+                // store-failed bodies never reach here: the gauge keeps the
+                // OLD served hash while the old policy keeps serving.
+                set_served_policy_sha256(&hash, served_hash);
                 KBS_POLICY_RELOADS.inc();
                 *last_hash = Some(hash);
                 PolicyReloadOutcome::Reloaded
@@ -245,6 +288,10 @@ impl ApiServer {
         let interval = self.config.policy_engine.policy_reload_interval_secs;
         let policy_config = self.config.policy_engine.clone();
         let policy_engine = self.policy_engine.clone();
+        // cap#469 D-C (D2): the task's served-hash state is initialised
+        // from the STARTUP hash — the label the boot gauge set (in `new`)
+        // — and moves only on accepted swaps.
+        let mut served_hash: Option<String> = Some(sha256_hex(startup_policy_raw.as_bytes()));
         let mut last_hash = Some(sha256_hex(startup_policy_raw.as_bytes()));
 
         tokio::spawn(async move {
@@ -257,8 +304,13 @@ impl ApiServer {
                 tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
                 // Outcomes are logged and counted inside the step; the loop
                 // runs until the process exits.
-                let _ =
-                    Self::policy_reload_step(&policy_config, &policy_engine, &mut last_hash).await;
+                let _ = Self::policy_reload_step(
+                    &policy_config,
+                    &policy_engine,
+                    &mut last_hash,
+                    &mut served_hash,
+                )
+                .await;
             }
         });
     }
@@ -373,6 +425,9 @@ impl ApiServer {
         policy_engine
             .set_policy(KBS_POLICY_ID, &startup_policy, true)
             .await?;
+
+        set_startup_served_policy_sha256(startup_policy_raw.as_str());
+
         let admin = Admin::try_from(config.admin.clone())?;
 
         #[cfg(feature = "as")]
@@ -2212,15 +2267,20 @@ mod policy_reload_tests {
 
         let config = signed_config(path.clone());
         let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(VALID_BODY_V1));
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
 
         assert_eq!(outcome, PolicyReloadOutcome::Unchanged);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), OLD_POLICY);
         assert_eq!(last_hash, Some(sha256_of(VALID_BODY_V1)));
     }
 
+    // cap#469 D-C: an accepted swap writes the process-global served-policy
+    // gauge, so every gauge-writing test takes the serial lock.
+    #[serial]
     #[tokio::test]
     async fn changed_valid_file_runs_the_startup_path_and_is_stored() {
         let dir = TempDir::new().unwrap();
@@ -2229,6 +2289,7 @@ mod policy_reload_tests {
 
         let config = signed_config(path.clone());
         let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(VALID_BODY_V1));
 
         // The mounted file changes (kubelet ConfigMap sync) to a new, valid
@@ -2236,7 +2297,8 @@ mod policy_reload_tests {
         let new_body = "{\"schema_version\":\"1\",\"artifacts\":[]}";
         std::fs::write(&path, new_body).unwrap();
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
 
         assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), new_body);
@@ -2252,6 +2314,7 @@ mod policy_reload_tests {
 
         let config = signed_config(path.clone());
         let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(VALID_BODY_V1));
 
         // The file changes to a body that fails signed-policy verification
@@ -2261,7 +2324,8 @@ mod policy_reload_tests {
 
         let failures_before = crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get();
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::Rejected);
 
         // The OLD policy stays in storage: no partial swap.
@@ -2275,7 +2339,8 @@ mod policy_reload_tests {
 
         // The rejected file version is recorded: the identical bytes are not
         // re-processed every tick.
-        let second = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let second =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(second, PolicyReloadOutcome::Unchanged);
         assert_eq!(
             crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get(),
@@ -2285,7 +2350,8 @@ mod policy_reload_tests {
 
         // A fixed body (new bytes) loads through the same path.
         std::fs::write(&path, VALID_BODY_V1).unwrap();
-        let third = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let third =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(third, PolicyReloadOutcome::Reloaded);
         assert_eq!(
             engine.get_policy(KBS_POLICY_ID).await.unwrap(),
@@ -2301,12 +2367,14 @@ mod policy_reload_tests {
 
         let config = signed_config(path.clone());
         let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(VALID_BODY_V1));
 
         // The file disappears mid-observation (a mount swap window).
         std::fs::remove_file(&path).unwrap();
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::ReadFailure);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), OLD_POLICY);
         // last_hash is untouched, so a later file with the original bytes is
@@ -2314,10 +2382,14 @@ mod policy_reload_tests {
         assert_eq!(last_hash, Some(sha256_of(VALID_BODY_V1)));
 
         std::fs::write(&path, VALID_BODY_V1).unwrap();
-        let after = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let after =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(after, PolicyReloadOutcome::Unchanged);
     }
 
+    // cap#469 D-C: an accepted swap writes the process-global served-policy
+    // gauge, so every gauge-writing test takes the serial lock.
+    #[serial]
     #[tokio::test]
     async fn unsigned_mode_reloads_a_changed_raw_policy() {
         let dir = TempDir::new().unwrap();
@@ -2327,12 +2399,14 @@ mod policy_reload_tests {
 
         let config = unsigned_config(path.clone());
         let engine = memory_engine_with(raw_v1).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(raw_v1));
 
         let raw_v2 = "package policy\n\ndefault allow := true\n";
         std::fs::write(&path, raw_v2).unwrap();
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), raw_v2);
     }
@@ -2362,6 +2436,9 @@ mod policy_reload_tests {
         }));
     }
 
+    // cap#469 D-C: an accepted swap writes the process-global served-policy
+    // gauge, so every gauge-writing test takes the serial lock.
+    #[serial]
     #[tokio::test]
     async fn file_swapped_after_startup_is_installed_on_first_poll() {
         // The race the review found (thread 4745224850): the file changes
@@ -2380,9 +2457,11 @@ mod policy_reload_tests {
         let engine = memory_engine_with(OLD_POLICY).await;
         // Baseline as spawn_policy_reload_task now computes it: the hash of
         // the exact bytes startup read, NOT of the file's current content.
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(startup_body));
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), replacement);
     }
@@ -2401,13 +2480,15 @@ mod policy_reload_tests {
 
         let config = unsigned_config(path.clone());
         let engine = memory_engine_with(raw_v1).await;
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(raw_v1));
 
         let malformed = "package policy\n\ndefault allow :=\n";
         std::fs::write(&path, malformed).unwrap();
 
         let failures_before = crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get();
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::Rejected);
 
         // The working policy keeps serving.
@@ -2416,10 +2497,14 @@ mod policy_reload_tests {
         // parallel, so assert growth, not an exact delta).
         assert!(crate::prometheus::KBS_POLICY_RELOAD_FAILURES.get() > failures_before);
         // The rejected version is recorded: identical bytes are not retried.
-        let second = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let second =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(second, PolicyReloadOutcome::Unchanged);
     }
 
+    // cap#469 D-C: an accepted swap writes the process-global served-policy
+    // gauge, so every gauge-writing test takes the serial lock.
+    #[serial]
     #[tokio::test]
     async fn signed_changed_valid_artifact_is_stored() {
         // A genuinely signed workload policy reloads (thread 4745225999: the
@@ -2465,11 +2550,265 @@ mod policy_reload_tests {
         };
         let engine = memory_engine_with(OLD_POLICY).await;
         // Baseline: the startup body was the previous (empty-set) policy.
+        let mut served_hash = None;
         let mut last_hash = Some(sha256_of(VALID_BODY_V1));
 
-        let outcome = ApiServer::policy_reload_step(&config, &engine, &mut last_hash).await;
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
         assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
         assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), signed_body);
+    }
+
+    // ── cap#469 D-C: the served-policy gauge ──────────────────────────────
+    // The gauge and the registry are process-global, so every test that
+    // asserts exported text takes the serial lock and resets the vector.
+
+    /// The served-policy gauge lines of the exported /metrics text (value
+    /// lines only; # HELP/# TYPE and other metrics are skipped).
+    fn served_gauge_lines() -> Vec<String> {
+        crate::prometheus::export_metrics()
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("kbs_served_policy_sha256{"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn reset_served_gauge() {
+        crate::prometheus::KBS_SERVED_POLICY_SHA256.reset();
+    }
+
+    /// A storage backend whose `set` always fails, to pin the
+    /// store-failure path of the reload step.
+    struct FailingStorage;
+
+    #[async_trait::async_trait]
+    impl key_value_storage::KeyValueStorage for FailingStorage {
+        async fn set(
+            &self,
+            _key: &str,
+            _value: &[u8],
+            _parameters: key_value_storage::SetParameters,
+        ) -> key_value_storage::Result<key_value_storage::SetResult> {
+            Err(
+                key_value_storage::KeyValueStorageError::InvalidConfiguration {
+                    message: "test: the store always fails".into(),
+                },
+            )
+        }
+
+        async fn update_if_present(
+            &self,
+            _key: &str,
+            _value: &[u8],
+        ) -> key_value_storage::Result<key_value_storage::UpdateResult> {
+            Err(
+                key_value_storage::KeyValueStorageError::InvalidConfiguration {
+                    message: "test: the store always fails".into(),
+                },
+            )
+        }
+
+        async fn list(&self) -> key_value_storage::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        async fn get(&self, _key: &str) -> key_value_storage::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _key: &str) -> key_value_storage::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        async fn delete_if_present(
+            &self,
+            _key: &str,
+        ) -> key_value_storage::Result<key_value_storage::DeleteResult> {
+            Ok(key_value_storage::DeleteResult::NotFound)
+        }
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn startup_gauge_names_the_boot_body() {
+        // D2/D3: the first child is the hash of the STARTUP file bytes —
+        // the same bytes `new` reads and stores — and it reads 1.
+        reset_served_gauge();
+        set_startup_served_policy_sha256(VALID_BODY_V1);
+        let lines = served_gauge_lines();
+        assert_eq!(lines.len(), 1, "exactly one child at startup: {lines:?}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(VALID_BODY_V1)
+            )
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn rejected_verification_keeps_the_old_served_hash_while_last_hash_moves() {
+        // The REJECT-PATH pin (D2): a body that fails verification moves
+        // `last_hash` (the identical bytes are not retried) but the gauge
+        // keeps the OLD served hash — the old policy is still serving.
+        reset_served_gauge();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        std::fs::write(&path, VALID_BODY_V1).unwrap();
+
+        let config = signed_config(path.clone());
+        let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
+        let mut last_hash = Some(sha256_of(VALID_BODY_V1));
+        // The boot state: the gauge names the startup body.
+        set_served_policy_sha256(&sha256_of(VALID_BODY_V1), &mut served_hash);
+
+        // The file changes to a body that fails signed-policy verification.
+        let invalid_body = "package policy\n\ndefault allow := true\n";
+        std::fs::write(&path, invalid_body).unwrap();
+
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Rejected);
+        assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), OLD_POLICY);
+        // last_hash moved (the rejected version is recorded)...
+        assert_eq!(last_hash, Some(sha256_of(invalid_body)));
+        // ...but the served gauge did not.
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(VALID_BODY_V1)
+            )]
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn rejected_rego_parse_keeps_the_old_served_hash_while_last_hash_moves() {
+        // The REJECT-PATH pin (D2), Rego-parse arm: same contract as the
+        // verification arm — the gauge keeps the OLD served hash.
+        reset_served_gauge();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        let raw_v1 = "package policy\n\ndefault allow := false\n";
+        std::fs::write(&path, raw_v1).unwrap();
+
+        let config = unsigned_config(path.clone());
+        let engine = memory_engine_with(raw_v1).await;
+        let mut served_hash = None;
+        let mut last_hash = Some(sha256_of(raw_v1));
+        set_served_policy_sha256(&sha256_of(raw_v1), &mut served_hash);
+
+        let malformed = "package policy\n\ndefault allow :=\n";
+        std::fs::write(&path, malformed).unwrap();
+
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Rejected);
+        assert_eq!(engine.get_policy(KBS_POLICY_ID).await.unwrap(), raw_v1);
+        assert_eq!(last_hash, Some(sha256_of(malformed)));
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(raw_v1)
+            )]
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn store_failure_keeps_the_gauge_and_the_served_state() {
+        // D2: a `set_policy` storage failure leaves the gauge (and the
+        // served state) unchanged — `last_hash` also stays, so the next
+        // tick retries the same body.
+        reset_served_gauge();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        let raw_v1 = "package policy\n\ndefault allow := false\n";
+        std::fs::write(&path, raw_v1).unwrap();
+
+        let config = unsigned_config(path.clone());
+        let engine: PolicyEngine<Regorus> = PolicyEngine::new(std::sync::Arc::new(FailingStorage));
+        let mut served_hash = None;
+        let mut last_hash = Some(sha256_of(raw_v1));
+        set_served_policy_sha256(&sha256_of(raw_v1), &mut served_hash);
+
+        let raw_v2 = "package policy\n\ndefault allow := true\n";
+        std::fs::write(&path, raw_v2).unwrap();
+
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::StoreFailure);
+        // last_hash does NOT move on a store failure: the next tick retries.
+        assert_eq!(last_hash, Some(sha256_of(raw_v1)));
+        // The gauge keeps the old served hash.
+        assert_eq!(served_hash, Some(sha256_of(raw_v1)));
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(raw_v1)
+            )]
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn two_accepted_swaps_leave_exactly_one_gauge_line() {
+        // The CHURN test (D2): after two successive accepted swaps the
+        // exported text carries exactly ONE value line — the new hash —
+        // and no line for either previous hash. The FORMAT is the label of
+        // the FILE bytes as read (D3).
+        reset_served_gauge();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        let raw_v1 = "package policy\n\ndefault allow := false\n";
+        std::fs::write(&path, raw_v1).unwrap();
+
+        let config = unsigned_config(path.clone());
+        let engine = memory_engine_with(raw_v1).await;
+        let mut served_hash = None;
+        let mut last_hash = Some(sha256_of(raw_v1));
+        set_served_policy_sha256(&sha256_of(raw_v1), &mut served_hash);
+
+        let raw_v2 = "package policy\n\ndefault allow := true\n";
+        std::fs::write(&path, raw_v2).unwrap();
+        let reloads_before = crate::prometheus::KBS_POLICY_RELOADS.get();
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
+
+        // The ORDER test (D2): the counter advanced AND the gauge already
+        // names the new body — the counter never reads ahead of the gauge.
+        assert!(crate::prometheus::KBS_POLICY_RELOADS.get() > reloads_before);
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(raw_v2)
+            )]
+        );
+
+        let raw_v3 = "package policy\n\nallow := true\n";
+        std::fs::write(&path, raw_v3).unwrap();
+        let outcome =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(outcome, PolicyReloadOutcome::Reloaded);
+
+        // Exactly one child: no line for raw_v1, none for raw_v2.
+        let lines = served_gauge_lines();
+        assert_eq!(lines.len(), 1, "the previous label was removed: {lines:?}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(raw_v3)
+            )
+        );
     }
 
     #[test]
