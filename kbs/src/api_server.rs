@@ -122,10 +122,20 @@ fn set_served_policy_sha256(new_hash: &str, served_hash: &mut Option<String>) {
         .with_label_values(&[new_hash])
         .set(1);
     if let Some(previous) = served_hash.replace(new_hash.to_string()) {
-        // Not-found cannot happen (the state mirrors the exported label),
-        // but the first swap is ignored defensively rather than unwrapped.
-        let _ =
-            crate::prometheus::KBS_SERVED_POLICY_SHA256.remove_label_values(&[previous.as_str()]);
+        // A restore to the exact previously-served bytes (A served -> B
+        // rejected -> A restored, thread 4815503610) reaches this branch
+        // with previous == new: removing that label would delete the ONLY
+        // series and leave cap's reader with Absent forever. Remove the
+        // previous label only when it differs from the new one — a genuine
+        // accepted A -> B swap still removes A, and the equal-label restore
+        // keeps the single series reading 1.
+        if previous != new_hash {
+            // Not-found cannot happen (the state mirrors the exported
+            // label), but the first swap is ignored defensively rather
+            // than unwrapped.
+            let _ = crate::prometheus::KBS_SERVED_POLICY_SHA256
+                .remove_label_values(&[previous.as_str()]);
+        }
     }
 }
 
@@ -2715,6 +2725,79 @@ mod policy_reload_tests {
             vec![format!(
                 "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
                 sha256_of(raw_v1)
+            )]
+        );
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn restoring_the_served_body_after_a_reject_keeps_the_series() {
+        // Thread 4815503610: A served -> B rejected -> A restored. The
+        // reject moves `last_hash` to B (deliberate — a bad body is not
+        // re-logged every tick) while the gauge keeps A, so restoring A's
+        // exact bytes passes the change check and reaches the store branch
+        // with previous == new. Removing the previous label there would
+        // delete the ONLY series — the scrape would export no served hash
+        // at all, cap's reader would read Absent, and the veto this gauge
+        // adds would be silently off. The guard keeps exactly one child,
+        // value 1, naming A, and the counter still advances (the store
+        // branch ran).
+        reset_served_gauge();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.rego");
+        std::fs::write(&path, VALID_BODY_V1).unwrap();
+
+        let config = signed_config(path.clone());
+        let engine = memory_engine_with(OLD_POLICY).await;
+        let mut served_hash = None;
+        let mut last_hash = Some(sha256_of(VALID_BODY_V1));
+        // The boot state: the gauge names A (the startup body).
+        set_served_policy_sha256(&sha256_of(VALID_BODY_V1), &mut served_hash);
+
+        // B: a body that fails signed-policy verification (raw Rego is not
+        // a signed artifact).
+        let invalid_body = "package policy\n\ndefault allow := true\n";
+        std::fs::write(&path, invalid_body).unwrap();
+        let rejected =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(rejected, PolicyReloadOutcome::Rejected);
+        assert_eq!(last_hash, Some(sha256_of(invalid_body)));
+        // The gauge still names A while the old policy keeps serving.
+        assert_eq!(served_hash, Some(sha256_of(VALID_BODY_V1)));
+
+        // A restored to the exact previously-served bytes.
+        std::fs::write(&path, VALID_BODY_V1).unwrap();
+        let reloads_before = crate::prometheus::KBS_POLICY_RELOADS.get();
+        let restored =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(restored, PolicyReloadOutcome::Reloaded);
+        assert_eq!(
+            engine.get_policy(KBS_POLICY_ID).await.unwrap(),
+            VALID_BODY_V1
+        );
+        assert!(crate::prometheus::KBS_POLICY_RELOADS.get() > reloads_before);
+
+        // EXACTLY ONE series, value 1, naming A — the equal-label restore
+        // must not remove the only child (the pre-fix code did).
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(VALID_BODY_V1)
+            )]
+        );
+
+        // The later poll of the same bytes is Unchanged and the scrape
+        // still exports the series: cap's reader keeps reading A, never
+        // Absent.
+        let later =
+            ApiServer::policy_reload_step(&config, &engine, &mut last_hash, &mut served_hash).await;
+        assert_eq!(later, PolicyReloadOutcome::Unchanged);
+        assert_eq!(
+            served_gauge_lines(),
+            vec![format!(
+                "kbs_served_policy_sha256{{sha256=\"{}\"}} 1",
+                sha256_of(VALID_BODY_V1)
             )]
         );
     }
