@@ -163,17 +163,22 @@ pub(crate) fn rego_texts_for_validation(
     config: &PolicyEngineConfig,
     policy_body: &str,
 ) -> Vec<String> {
-    if !config.require_signed_policy {
-        // The stored body IS the Rego that evaluation will parse.
-        return vec![policy_body.to_string()];
-    }
-
+    // A structured body (a signed set or a single signed artifact, exactly
+    // what CAP publishes) validates per artifact in BOTH modes: treating the
+    // envelope JSON itself as the candidate Rego rejected every valid
+    // publication on unsigned-mode installations (the cap#439 reload fence
+    // then never proved and every publication fell back to a pod roll).
     if let Ok(set) = serde_json::from_str::<SignedPolicyArtifactSet>(policy_body) {
         return set.artifacts.into_iter().map(|a| a.rego_text).collect();
     }
 
     if let Ok(artifact) = serde_json::from_str::<SignedPolicyArtifact>(policy_body) {
         return vec![artifact.rego_text];
+    }
+
+    if !config.require_signed_policy {
+        // The stored body IS the Rego that evaluation will parse.
+        return vec![policy_body.to_string()];
     }
 
     // Unreachable for a body that passed `policy_for_storage` under signed
@@ -957,5 +962,104 @@ mod tests {
 
         assert_eq!(decoded[0], ("purpose".into(), b"enclava-rekey-v1".to_vec()));
         assert_eq!(decoded[2], ("new_value_sha256".into(), vec![1u8; 32]));
+    }
+
+    /// Unsigned-mode reload validation must derive candidates from a
+    /// published set's artifacts, never from the envelope JSON itself
+    /// (treating the envelope as Rego rejected every CAP publication on
+    /// unsigned-mode installations and starved the cap#439 reload fence).
+    #[test]
+    fn unsigned_mode_validates_set_artifacts_not_the_envelope() {
+        let config = PolicyEngineConfig {
+            require_signed_policy: false,
+            ..Default::default()
+        };
+        let rego_a = "package policy\n\ndefault allow := false\n";
+        let rego_b = "package other\n\ndefault deny := true\n";
+        let set = serde_json::to_string(&SignedPolicyArtifactSet {
+            schema_version: Some("enclava-signed-policy-set-v2".into()),
+            artifacts: vec![
+                SignedPolicyArtifact {
+                    metadata: metadata_for(rego_a),
+                    rego_text: rego_a.into(),
+                    rego_sha256: None,
+                    agent_policy_text: None,
+                    agent_policy_sha256: None,
+                    signature: String::new(),
+                    verify_pubkey_b64: None,
+                    org_keyring: None,
+                },
+                SignedPolicyArtifact {
+                    metadata: metadata_for(rego_b),
+                    rego_text: rego_b.into(),
+                    rego_sha256: None,
+                    agent_policy_text: None,
+                    agent_policy_sha256: None,
+                    signature: String::new(),
+                    verify_pubkey_b64: None,
+                    org_keyring: None,
+                },
+            ],
+        })
+        .unwrap();
+
+        assert_eq!(
+            rego_texts_for_validation(&config, &set),
+            vec![rego_a.to_string(), rego_b.to_string()]
+        );
+    }
+
+    #[test]
+    fn unsigned_mode_validates_single_artifact_text() {
+        let config = PolicyEngineConfig {
+            require_signed_policy: false,
+            ..Default::default()
+        };
+        let artifact = serde_json::to_string(&SignedPolicyArtifact {
+            metadata: metadata_for(TEST_REGO),
+            rego_text: TEST_REGO.into(),
+            rego_sha256: None,
+            agent_policy_text: None,
+            agent_policy_sha256: None,
+            signature: String::new(),
+            verify_pubkey_b64: None,
+            org_keyring: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            rego_texts_for_validation(&config, &artifact),
+            vec![TEST_REGO.to_string()]
+        );
+    }
+
+    #[test]
+    fn unsigned_mode_still_treats_raw_rego_as_the_candidate() {
+        let config = PolicyEngineConfig {
+            require_signed_policy: false,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            rego_texts_for_validation(&config, TEST_REGO),
+            vec![TEST_REGO.to_string()]
+        );
+    }
+
+    #[test]
+    fn signed_mode_is_unchanged_by_set_aware_validation() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let config = signed_policy_config(&sk.verifying_key());
+        let artifact = signed_policy(&sk, TEST_REGO);
+        let set = serde_json::to_string(&SignedPolicyArtifactSet {
+            schema_version: Some("enclava-signed-policy-set-v2".into()),
+            artifacts: vec![artifact],
+        })
+        .unwrap();
+
+        assert_eq!(
+            rego_texts_for_validation(&config, &set),
+            vec![TEST_REGO.to_string()]
+        );
     }
 }
