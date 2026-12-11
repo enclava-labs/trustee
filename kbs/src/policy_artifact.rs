@@ -155,7 +155,10 @@ fn select_unsigned_artifact(
     }
     if let Some(descriptor_core_hash) = claim_str.and_then(extract_descriptor_core_hash) {
         for artifact in artifacts {
-            if same_encoded_32(&artifact.metadata.descriptor_core_hash, &descriptor_core_hash) {
+            if same_encoded_32(
+                &artifact.metadata.descriptor_core_hash,
+                &descriptor_core_hash,
+            ) {
                 return Ok(artifact);
             }
         }
@@ -1194,7 +1197,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(rego_for_evaluation(&config, &body, None).unwrap(), TEST_REGO);
+        assert_eq!(
+            rego_for_evaluation(&config, &body, None).unwrap(),
+            TEST_REGO
+        );
     }
 
     #[test]
